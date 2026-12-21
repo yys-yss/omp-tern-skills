@@ -45,7 +45,7 @@ A block whose program exits 0 closes unless `--keep-open`; a failing program lea
 - Never run `tern focus`, `tern ctl shot`, `tern restart` or `tern daemon stop` unless asked.
 - `tern wait --until idle=MS` treats a silent command as idle, and `--until prompt` was unreliable in
   community testing (Jaleel-VS/jaleel_skills `tern-panes`, Tern 0.9.0). For omp blocks, read the session
-  file instead (the `threads` skill does).
+  file instead (the `sessions` skill does).
 - Keys sent to an omp block answer whatever is open: `Enter` or `Ctrl+Q` on a pending tool approval
   approves it. Check the block is not waiting for input before sending.
 - Do not use `tern ctl carly lua` / `cx.agents` for agent work: answers share one slot
@@ -67,4 +67,4 @@ tern new tab --cwd "$PWD" --json -- omp --fork "$PI_SESSION_FILE"
 ```
 
 Only the saved transcript is copied (startup flags such as `--model` are not carried) and the fork does not
-report back. For tracked forks with status, use `thread fork` from the `threads` skill.
+report back. For tracked forks with status, use `session fork` from the `sessions` skill.
