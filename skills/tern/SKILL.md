@@ -8,6 +8,10 @@ description: Drive the Tern terminal from omp's bash tool. Open tabs and panes, 
 Tern is a multiplexing terminal; every tab holds blocks (panes) that run programs. The `tern` CLI scripts
 the window from inside any pane.
 
+Terms: a Tern **session** is the top level (session → tabs → blocks; `tern new session NAME`). An omp
+session is one conversation (a `.jsonl` under `~/.omp/agent/sessions`). A block running omp is an
+**agent block**; the `agents` skill calls one such omp-in-a-block an agent.
+
 ## Detect
 
 Inside Tern when both `TERN_PANE` (this block's numeric id) and `TERN_PANE_SOCKET` are set. They exist in the
@@ -45,7 +49,7 @@ A block whose program exits 0 closes unless `--keep-open`; a failing program lea
 - Never run `tern focus`, `tern ctl shot`, `tern restart` or `tern daemon stop` unless asked.
 - `tern wait --until idle=MS` treats a silent command as idle, and `--until prompt` was unreliable in
   community testing (Jaleel-VS/jaleel_skills `tern-panes`, Tern 0.9.0). For omp blocks, read the session
-  file instead (the `sessions` skill does).
+  file instead (the `agents` skill does).
 - Keys sent to an omp block answer whatever is open: `Enter` or `Ctrl+Q` on a pending tool approval
   approves it. Check the block is not waiting for input before sending.
 - Do not use `tern ctl carly lua` / `cx.agents` for agent work: answers share one slot
@@ -67,4 +71,4 @@ tern new tab --cwd "$PWD" --json -- omp --fork "$PI_SESSION_FILE"
 ```
 
 Only the saved transcript is copied (startup flags such as `--model` are not carried) and the fork does not
-report back. For tracked forks with status, use `session fork` from the `sessions` skill.
+report back. For tracked forks with status, use `agent fork` from the `agents` skill.

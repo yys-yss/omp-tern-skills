@@ -1,30 +1,30 @@
 #!/usr/bin/env bash
-# session: omp sessions in their own Tern agent blocks, tracked in ~/.omp/agent/tern-sessions/<id>.json
-# (id = omp session id). Needs bash 4+, jq, git, omp, tern; gh for `pr`/`cleanup`.
+# agent: omp running in its own Tern agent block, tracked in ~/.omp/agent/tern-agents/<id>.json
+# (id = the omp session id). Needs bash 4+, jq, git, omp, tern; gh for `pr`/`cleanup`.
 # jq programs are single-quoted on purpose; R_* variables are set by load() through eval.
 # shellcheck disable=SC2016,SC2154
 set -euo pipefail
 
-AGENT_DIR=${SESSIONS_AGENT_DIR:-$HOME/.omp/agent}
-REG=${SESSIONS_REGISTRY:-$AGENT_DIR/tern-sessions}
-SESSIONS=${SESSIONS_OMP_DIR:-$AGENT_DIR/sessions}
-WT_ROOT=${SESSIONS_WORKTREES:-$HOME/.omp/worktrees}
-STALE_DAYS=${SESSIONS_STALE_DAYS:-7}
+AGENT_DIR=${AGENTS_OMP_AGENT_DIR:-$HOME/.omp/agent}
+REG=${AGENTS_REGISTRY:-$AGENT_DIR/tern-agents}
+SESSIONS=${AGENTS_OMP_SESSIONS:-$AGENT_DIR/sessions}
+WT_ROOT=${AGENTS_WORKTREES:-$HOME/.omp/worktrees}
+STALE_DAYS=${AGENTS_STALE_DAYS:-7}
 TAIL_LINES=400
 SELF=$(realpath "${BASH_SOURCE[0]}")
 
 usage() {
 	cat <<'EOF'
-usage: session COMMAND [ARGS]
+usage: agent COMMAND [ARGS]
 
   new [--worktree [--branch B] [--base REF]] [--model M | --models a,b,c] [--thinking L]
       [--approval MODE] [--split] [--title T] [--cwd DIR] PROMPT|-
-                                                      start a session in a new agent block
-                                                      (--models: one worktree + session per model)
-  ls [--all] [--group G] [--json]                     sessions by status
+                                                      start omp in a new agent block
+                                                      (--models: one worktree + agent per model)
+  ls [--all] [--group G] [--json]                     agents by status
   read ID [--last N]                                  conversation on the active branch
   last ID                                             final assistant text
-  send ID [--follow-up] TEXT|-                        steer (Enter) or follow up (Ctrl+Q); resumes a closed session
+  send ID [--follow-up] TEXT|-                        steer (Enter) or follow up (Ctrl+Q); resumes a closed agent
   wait ID... [--any] [--timeout S]                    0 idle, 2 waiting for you, 3 failed/interrupted,
                                                       4 closed/exited/removed, 124 timeout
   stop ID                                             interrupt the running turn
@@ -32,16 +32,16 @@ usage: session COMMAND [ARGS]
   fork ID [--worktree [--branch B]] [--model M] [--thinking L] [--split] [--title T] [PROMPT|-]
   close ID | resume ID [--split]                      close the block (keep session and worktree) / resume it
   remove ID [--delete-worktree] [--force]             close and drop from ls; optionally delete its worktree
-  diff ID [--stat]                                    changes since the session's base commit
+  diff ID [--stat]                                    changes since the agent's base commit
   pr ID [--create]                                    the branch's PR; --create pushes and opens one
-  cleanup [--apply]                                   close sessions whose PR closed or idle > 7 days
+  cleanup [--apply]                                   close agents whose PR closed or idle > 7 days
   pin ID | unpin ID
 
 ID is the omp session id or any unique prefix.
 EOF
 }
 
-die() { printf 'session: %s\n' "$*" >&2; exit 1; }
+die() { printf 'agent: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*" >&2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
 now_iso() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
@@ -63,7 +63,7 @@ reg_update() {
 load() {
 	local f
 	f=$(reg_file "$1")
-	[[ -f $f ]] || die "no session $1"
+	[[ -f $f ]] || die "no agent $1"
 	eval "$(jq -r '
 		def s: if . == null then "" else tostring end;
 		@sh "R_id=\(.id) R_state=\(.state | s) R_block=\(.block | s) R_marker=\(.marker | s)
@@ -75,15 +75,15 @@ load() {
 		R_created=\(.created | s) R_placement=\(.placement | s)"' "$f")"
 }
 
-# find_session PREFIX -> full id
-find_session() {
+# find_agent PREFIX -> full id
+find_agent() {
 	local p=${1,,} m f
-	[[ $p =~ ^[0-9a-f-]+$ ]] || die "bad session id: $1"
+	[[ $p =~ ^[0-9a-f-]+$ ]] || die "bad agent id: $1"
 	shopt -s nullglob
 	m=("$REG/$p"*.json)
 	shopt -u nullglob
-	((${#m[@]})) || die "no session matches $1"
-	((${#m[@]} == 1)) || die "ambiguous id $1 (${#m[@]} sessions match)"
+	((${#m[@]})) || die "no agent matches $1"
+	((${#m[@]} == 1)) || die "ambiguous id $1 (${#m[@]} agents match)"
 	f=${m[0]##*/}
 	printf '%s' "${f%.json}"
 }
@@ -117,7 +117,7 @@ slugify() {
 	s=${s#-}
 	s=${s:0:${2:-32}}
 	s=${s%-}
-	printf '%s' "${s:-session}"
+	printf '%s' "${s:-agent}"
 }
 
 title_from_prompt() {
@@ -186,7 +186,7 @@ launch() { # ID SPLIT
 	need tern
 	load_panes
 	cwd=$(jq -r .cwd "$(reg_file "$id")")
-	[[ -d $cwd ]] || die "session directory is gone: $cwd"
+	[[ -d $cwd ]] || die "agent directory is gone: $cwd"
 	sf=$(session_file "$id")
 	if [[ -n $sf ]]; then
 		# A second omp on a session it does not own moves to a new session id: adopt the open block instead.
@@ -467,7 +467,7 @@ new_per_model() {
 cmd__exec() { # internal: run by Tern inside the new block
 	local id=$1 f sf pending="" prompt=""
 	f=$(reg_file "$id")
-	[[ -f $f ]] || die "no session $id"
+	[[ -f $f ]] || die "no agent $id"
 	load "$id"
 	cd "$R_cwd"
 	pending=$(jq -j '.pending // ""' "$f"; printf x)
@@ -536,7 +536,7 @@ cmd_ls() {
 		printf '%s\n' "${objs[@]}" | jq -s 'sort_by(._rank, -._act) | map(del(._rank, ._act))'
 		return
 	fi
-	((${#rows[@]})) || { note "no sessions"; return; }
+	((${#rows[@]})) || { note "no agents"; return; }
 	printf ' %s  %s  %s  %s  %s\n' "$(pad ID 8)" "$(pad STATUS 11)" "$(pad TITLE 46)" "$(pad 'BRANCH / PR' 28)" AGE
 	printf '%s\n' "${rows[@]}" | sort -t $'\t' -k1,1n -k2,2nr | cut -f3-
 }
@@ -552,7 +552,7 @@ BRANCH_JQ='
 cmd_read() {
 	local id n=0 sf
 	(($#)) || die "read: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	while (($#)); do
 		case $1 in
 		--last) n=${2?--last needs a value}; shift ;;
@@ -562,7 +562,7 @@ cmd_read() {
 	done
 	[[ $n =~ ^[0-9]+$ ]] || die "--last needs a number"
 	sf=$(session_file "$id")
-	[[ -n $sf ]] || die "session ${id:0:8} has no session file yet"
+	[[ -n $sf ]] || die "agent ${id:0:8} has no session file yet"
 	jq -nRr --argjson n "$n" "$BRANCH_JQ"'
 	| def text: if type == "string" then . else [.[]? | select(.type == "text") | .text] | join("\n") end;
 	  def clip($k): if length > $k then .[:$k] + "…" else . end;
@@ -588,22 +588,22 @@ cmd_read() {
 cmd_last() {
 	local id sf out
 	(($#)) || die "last: ID required"
-	id=$(find_session "$1")
+	id=$(find_agent "$1")
 	sf=$(session_file "$id")
-	[[ -n $sf ]] || die "session ${id:0:8} has no session file yet"
+	[[ -n $sf ]] || die "agent ${id:0:8} has no session file yet"
 	out=$(jq -nRr "$BRANCH_JQ"'
 	| map(select(.type == "message" and .message.role == "assistant")
 	      | [.message.content[]? | select(type == "object" and .type == "text") | .text] | join("\n")
 	      | select(length > 0))
 	| last // empty' <"$sf")
-	[[ -n $out ]] || die "session ${id:0:8} has no assistant reply yet"
+	[[ -n $out ]] || die "agent ${id:0:8} has no assistant reply yet"
 	printf '%s\n' "$out"
 }
 
 cmd_send() {
 	local followup=0 id text st
 	(($#)) || die "send: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	while (($#)); do
 		case $1 in
 		--follow-up) followup=1 ;;
@@ -628,16 +628,16 @@ cmd_send() {
 	fi
 	load "$id"
 	case $st in
-	removed) die "session ${id:0:8} is removed" ;;
+	removed) die "agent ${id:0:8} is removed" ;;
 	closed | exited)
 		reg_update "$id" '.pending = $t | .marker = $m | .state = "active"' --arg t "$text" --arg m "$(now_iso)"
 		launch "$id" 0
 		printf '%s  resumed in %s with the message\n' "${id:0:8}" "$LAUNCHED"
 		return ;;
 	waiting)
-		die "session ${id:0:8} is waiting for an approval or an answer; it must be answered in its block (session focus ${id:0:8}). Keys sent now would answer the prompt." ;;
+		die "agent ${id:0:8} is waiting for an approval or an answer; it must be answered in its block (agent focus ${id:0:8}). Keys sent now would answer the prompt." ;;
 	starting)
-		die "session ${id:0:8} is still starting; retry once it is working or idle" ;;
+		die "agent ${id:0:8} is still starting; retry once it is working or idle" ;;
 	esac
 	reg_update "$id" '.marker = $m' --arg m "$(now_iso)"
 	# Bracketed paste: newlines stay in the draft and "/" or "@" open no completion menu that Enter would pick.
@@ -654,7 +654,7 @@ cmd_wait() {
 		--any) any=1 ;;
 		--timeout) timeout=${2?--timeout needs a value}; shift ;;
 		-*) die "wait: unknown option $1" ;;
-		*) ids+=("$(find_session "$1")") ;;
+		*) ids+=("$(find_agent "$1")") ;;
 		esac
 		shift
 	done
@@ -688,10 +688,10 @@ cmd_wait() {
 cmd_stop() {
 	local id st
 	(($#)) || die "stop: ID required"
-	id=$(find_session "$1")
+	id=$(find_agent "$1")
 	st=$(status_of "$id")
 	load "$id"
-	[[ $st == working ]] || die "session ${id:0:8} is $st, not working"
+	[[ $st == working ]] || die "agent ${id:0:8} is $st, not working"
 	tern send "$R_block" keys Escape >/dev/null
 	printf '%s  interrupt sent\n' "${id:0:8}"
 }
@@ -699,9 +699,9 @@ cmd_stop() {
 cmd_focus() {
 	local id
 	(($#)) || die "focus: ID required"
-	id=$(find_session "$1")
+	id=$(find_agent "$1")
 	load "$id"
-	block_live "$R_block" "$(session_file "$id")" || die "session ${id:0:8} has no open block; use: session resume ${id:0:8}"
+	block_live "$R_block" "$(session_file "$id")" || die "agent ${id:0:8} has no open block; use: session resume ${id:0:8}"
 	tern focus "$R_block" >/dev/null
 	printf '%s  focused block %s\n' "${id:0:8}" "$R_block"
 }
@@ -709,7 +709,7 @@ cmd_focus() {
 cmd_fork() {
 	local id sf worktree=0 opts=() prompt=()
 	(($#)) || die "fork: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	while (($#)); do
 		case $1 in
 		--worktree) worktree=1 ;;
@@ -722,7 +722,7 @@ cmd_fork() {
 		shift
 	done
 	sf=$(session_file "$id")
-	[[ -n $sf ]] || die "session ${id:0:8} has no session file to fork yet"
+	[[ -n $sf ]] || die "agent ${id:0:8} has no session file to fork yet"
 	load "$id"
 	local -a args=(--parent "$id" --fork-from "$sf")
 	if ((worktree)); then
@@ -746,9 +746,9 @@ close_block() { # ID (after load); never closes a block that now runs another se
 cmd_close() {
 	local id
 	(($#)) || die "close: ID required"
-	id=$(find_session "$1")
+	id=$(find_agent "$1")
 	load "$id"
-	[[ $R_state == removed ]] && die "session ${id:0:8} is removed"
+	[[ $R_state == removed ]] && die "agent ${id:0:8} is removed"
 	close_block "$id"
 	reg_update "$id" '.state = "closed" | .block = null | .closed_at = $t | del(.marker, .pending)' --arg t "$(now_iso)"
 	printf '%s  closed (session%s kept)\n' "${id:0:8}" "${R_worktree:+ and worktree}"
@@ -757,11 +757,11 @@ cmd_close() {
 cmd_resume() {
 	local id split=0
 	(($#)) || die "resume: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	[[ ${1:-} == --split ]] && split=1
 	load "$id"
-	block_live "$R_block" "$(session_file "$id")" && die "session ${id:0:8} is open in block $R_block (session focus ${id:0:8})"
-	[[ -d $R_cwd ]] || die "session directory is gone: $R_cwd"
+	block_live "$R_block" "$(session_file "$id")" && die "agent ${id:0:8} is open in block $R_block (agent focus ${id:0:8})"
+	[[ -d $R_cwd ]] || die "agent directory is gone: $R_cwd"
 	reg_update "$id" '.state = "active" | del(.marker, .closed_at)'
 	launch "$id" "$split"
 	printf '%s  resumed in %s\n' "${id:0:8}" "$LAUNCHED"
@@ -776,7 +776,7 @@ branch_merged() { # after load: 0 if R_branch is merged into R_base (or its PR m
 cmd_remove() {
 	local id delwt=0 force=0 dirty
 	(($#)) || die "remove: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	while (($#)); do
 		case $1 in
 		--delete-worktree) delwt=1 ;;
@@ -789,7 +789,7 @@ cmd_remove() {
 	if ((delwt)) && [[ -n $R_worktree && -d $R_worktree ]]; then
 		dirty=$(git -C "$R_worktree" status --porcelain)
 		if [[ -n $dirty ]] && ((!force)); then
-			note "session: worktree $R_worktree has uncommitted changes:"
+			note "agent: worktree $R_worktree has uncommitted changes:"
 			note "$dirty"
 			die "refusing to delete it; commit them or pass --force"
 		fi
@@ -818,13 +818,13 @@ cmd_remove() {
 cmd_diff() {
 	local id stat=0 dir f
 	(($#)) || die "diff: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	[[ ${1:-} == --stat ]] && stat=1
 	load "$id"
 	dir=${R_worktree:-$R_cwd}
-	[[ -d $dir ]] || die "session directory is gone: $dir"
-	[[ -n $R_base_sha ]] || die "session ${id:0:8} is not in a git repository"
-	[[ -n $R_worktree ]] || note "session: ${id:0:8} shares the checkout $dir; this diff includes anyone's changes there since $(git -C "$dir" rev-parse --short "$R_base_sha")"
+	[[ -d $dir ]] || die "agent directory is gone: $dir"
+	[[ -n $R_base_sha ]] || die "agent ${id:0:8} is not in a git repository"
+	[[ -n $R_worktree ]] || note "agent: ${id:0:8} shares the checkout $dir; this diff includes anyone's changes there since $(git -C "$dir" rev-parse --short "$R_base_sha")"
 	if ((stat)); then
 		git -C "$dir" diff --stat "$R_base_sha"
 		git -C "$dir" ls-files --others --exclude-standard | sed 's/^/ ?? /'
@@ -845,22 +845,22 @@ pr_lookup() { # after load; prints JSON object or nothing
 cmd_pr() {
 	local id create=0 pr dir
 	(($#)) || die "pr: ID required"
-	id=$(find_session "$1"); shift
+	id=$(find_agent "$1"); shift
 	[[ ${1:-} == --create ]] && create=1
 	need gh
 	load "$id"
-	[[ -n $R_branch ]] || die "session ${id:0:8} has no branch"
+	[[ -n $R_branch ]] || die "agent ${id:0:8} has no branch"
 	dir=${R_worktree:-$R_cwd}
 	pr=$(pr_lookup)
 	if [[ -z $pr ]] && ((create)); then
-		[[ $R_branch != "$R_base" ]] || die "session ${id:0:8} works on $R_branch directly; a PR needs its own branch"
+		[[ $R_branch != "$R_base" ]] || die "agent ${id:0:8} works on $R_branch directly; a PR needs its own branch"
 		git -C "$dir" push -u origin "$R_branch"
 		local -a a=(--fill --head "$R_branch")
 		[[ -n $R_base ]] && git -C "$dir" show-ref --verify --quiet "refs/heads/$R_base" && a+=(--base "$R_base")
 		(cd "$dir" && gh pr create "${a[@]}")
 		pr=$(pr_lookup)
 	fi
-	[[ -n $pr ]] || { note "no PR for branch $R_branch (session pr ${id:0:8} --create opens one)"; return 1; }
+	[[ -n $pr ]] || { note "no PR for branch $R_branch (agent pr ${id:0:8} --create opens one)"; return 1; }
 	reg_update "$id" '.pr = ($pr | fromjson | {number, url, state, title})' --arg pr "$pr"
 	jq -r '"#\(.number) \(.state | ascii_downcase)\(if .isDraft then " draft" else "" end)  \(.title)\n\(.url)"' <<<"$pr"
 }
@@ -900,14 +900,14 @@ cmd_cleanup() {
 		IFS=$'\t' read -r id r t <<<"$line"
 		if ((apply)); then cmd_close "$id"; else printf 'would close %s  %s  (%s)\n' "${id:0:8}" "$t" "$r"; fi
 	done
-	((apply)) || echo "run: session cleanup --apply"
+	((apply)) || echo "run: agent cleanup --apply"
 }
 
 cmd_pin() {
 	local id v=$1
 	shift
 	(($#)) || die "ID required"
-	id=$(find_session "$1")
+	id=$(find_agent "$1")
 	reg_update "$id" '.pinned = $v' --argjson v "$v"
 	printf '%s  %s\n' "${id:0:8}" "$([[ $v == true ]] && echo pinned || echo unpinned)"
 }
@@ -936,7 +936,7 @@ main() {
 	cleanup) cmd_cleanup "$@" ;;
 	pin) cmd_pin true "$@" ;;
 	unpin) cmd_pin false "$@" ;;
-	status) local id; id=$(find_session "${1?ID required}"); status_of "$id"; echo ;;
+	status) local id; id=$(find_agent "${1?ID required}"); status_of "$id"; echo ;;
 	_exec) cmd__exec "$@" ;;
 	-h | --help | help) usage ;;
 	*) usage >&2; exit 2 ;;

@@ -30,6 +30,6 @@ for dir in "$src"/*/; do
 done
 
 for tool in jq git tern; do
-	command -v "$tool" >/dev/null 2>&1 || echo "warning: $tool not found (needed by session)" >&2
+	command -v "$tool" >/dev/null 2>&1 || echo "warning: $tool not found (needed by agent)" >&2
 done
-command -v gh >/dev/null 2>&1 || echo "note: gh not found (session pr/cleanup use it)" >&2
+command -v gh >/dev/null 2>&1 || echo "note: gh not found (agent pr/cleanup use it)" >&2
