@@ -1,0 +1,959 @@
+#!/usr/bin/env bash
+# thread: T3 Code-style threads on omp + Tern.
+# A thread is one omp session (id = omp session id) running in its own Tern block,
+# tracked in ~/.omp/agent/threads/<id>.json. Needs bash 4+, jq, git, tern; gh for `pr`/`sweep`.
+# jq programs are single-quoted on purpose; R_* variables are set by load() through eval.
+# shellcheck disable=SC2016,SC2154
+set -euo pipefail
+
+AGENT_DIR=${THREAD_AGENT_DIR:-$HOME/.omp/agent}
+REG=${THREAD_REGISTRY:-$AGENT_DIR/threads}
+SESSIONS=${THREAD_SESSIONS:-$AGENT_DIR/sessions}
+WT_ROOT=${THREAD_WORKTREES:-$HOME/.omp/worktrees}
+STALE_DAYS=${THREAD_STALE_DAYS:-7}
+TAIL_LINES=400
+SELF=$(realpath "${BASH_SOURCE[0]}")
+
+usage() {
+	cat <<'EOF'
+usage: thread COMMAND [ARGS]
+
+  new [--worktree [--branch B] [--base REF]] [--model M] [--thinking L] [--approval MODE]
+      [--split] [--title T] [--cwd DIR] PROMPT|-        start a thread (PROMPT - reads stdin)
+  ls [--all] [--group G] [--json]                     threads by status
+  read ID [--last N]                                  conversation on the active branch
+  last ID                                             final assistant text
+  send ID [--queue] TEXT|-                            steer (Enter) or queue (Ctrl+Q); reopens a closed thread
+  wait ID... [--any] [--timeout S]                    0 idle, 2 needs input, 3 failed/interrupted,
+                                                      4 closed/exited, 124 timeout
+  stop ID                                             interrupt the running turn
+  focus ID                                            bring its block forward
+  fork ID [--worktree [--branch B]] [--model M] [--thinking L] [--split] [--title T] [PROMPT|-]
+  settle ID | reopen ID [--split]                     close the block (keep session) / resume it
+  archive ID [--delete-worktree] [--force]            hide; optionally remove its worktree
+  diff ID [--stat]                                    changes since the thread's base commit
+  fanout --models a,b,c [new options] PROMPT|-        one worktree + thread per model
+  pr ID [--create]                                    the branch's PR; --create pushes and opens one
+  sweep [--apply]                                     settle threads whose PR closed or idle > 7 days
+  pin ID | unpin ID
+
+ID is the omp session id or any unique prefix.
+EOF
+}
+
+die() { printf 'thread: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*" >&2; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
+now_iso() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+
+# ---------- registry ----------
+
+reg_file() { printf '%s/%s.json' "$REG" "$1"; }
+
+# reg_update ID FILTER [jq args...]: rewrite the record atomically.
+reg_update() {
+	local id=$1 filter=$2 f tmp
+	shift 2
+	f=$(reg_file "$id")
+	tmp=$(mktemp "$REG/.$id.XXXXXX")
+	if jq "$@" "$filter" "$f" >"$tmp"; then mv -f "$tmp" "$f"; else rm -f "$tmp"; die "registry update failed for $id"; fi
+}
+
+# load ID: sets R_* from the record.
+load() {
+	local f
+	f=$(reg_file "$1")
+	[[ -f $f ]] || die "no thread $1"
+	eval "$(jq -r '
+		def s: if . == null then "" else tostring end;
+		@sh "R_id=\(.id) R_state=\(.state | s) R_block=\(.block | s) R_marker=\(.marker | s)
+		R_cwd=\(.cwd | s) R_title=\(.title | s) R_title_source=\(.title_source | s)
+		R_branch=\(.branch | s) R_worktree=\(.worktree | s) R_base=\(.base | s) R_base_sha=\(.base_sha | s)
+		R_repo=\(.repo | s) R_model=\(.model | s) R_thinking=\(.thinking | s) R_approval=\(.approval | s)
+		R_parent=\(.parent | s) R_group=\(.group | s) R_pinned=\(.pinned // false | s)
+		R_pr_url=\(.pr.url | s) R_pr_state=\(.pr.state | s) R_pr_number=\(.pr.number | s)
+		R_created=\(.created | s) R_placement=\(.placement | s)"' "$f")"
+}
+
+# find_thread PREFIX -> full id
+find_thread() {
+	local p=${1,,} m f
+	[[ $p =~ ^[0-9a-f-]+$ ]] || die "bad thread id: $1"
+	shopt -s nullglob
+	m=("$REG/$p"*.json)
+	shopt -u nullglob
+	((${#m[@]})) || die "no thread matches $1"
+	((${#m[@]} == 1)) || die "ambiguous id $1 (${#m[@]} threads match)"
+	f=${m[0]##*/}
+	printf '%s' "${f%.json}"
+}
+
+all_ids() {
+	local f
+	shopt -s nullglob
+	for f in "$REG"/*.json; do f=${f##*/}; printf '%s\n' "${f%.json}"; done
+	shopt -u nullglob
+}
+
+session_file() {
+	local id=$1 f
+	f=$(jq -r '.session_file // empty' "$(reg_file "$id")")
+	if [[ -n $f && -f $f ]]; then printf '%s' "$f"; return; fi
+	f=$(find "$SESSIONS" -mindepth 2 -maxdepth 2 -name "*_${id}.jsonl" -print -quit 2>/dev/null || true)
+	[[ -n $f ]] || return 0
+	reg_update "$id" '.session_file = $f' --arg f "$f"
+	printf '%s' "$f"
+}
+
+new_uuid() {
+	if [[ -r /proc/sys/kernel/random/uuid ]]; then cat /proc/sys/kernel/random/uuid
+	elif command -v uuidgen >/dev/null; then uuidgen -r | tr '[:upper:]' '[:lower:]'
+	else die "no uuid source"; fi
+}
+
+slugify() {
+	local s
+	s=$(printf '%s' "${1,,}" | LC_ALL=C tr -c 'a-z0-9' '-' | LC_ALL=C tr -s '-')
+	s=${s#-}
+	s=${s:0:${2:-32}}
+	s=${s%-}
+	printf '%s' "${s:-thread}"
+}
+
+title_from_prompt() {
+	local line
+	while IFS= read -r line; do
+		line=${line#"${line%%[![:space:]]*}"}
+		[[ -n $line ]] && break
+	done <<<"$1"
+	[[ ${#line} -gt 60 ]] && line="${line:0:59}…"
+	printf '%s' "${line:-untitled}"
+}
+
+read_text_arg() { # joins args; "-" reads stdin verbatim
+	if [[ $# -eq 1 && $1 == - ]]; then
+		local t
+		t=$(cat; printf x)
+		t=${t%x}
+		printf '%s' "${t%$'\n'}"
+	else
+		printf '%s' "$*"
+	fi
+}
+
+# ---------- tern ----------
+
+declare -A PANE=() PANE_SF=()
+PANES_LOADED=0
+load_panes() {
+	((PANES_LOADED)) && return 0
+	PANE=() PANE_SF=()
+	local p e s
+	while IFS=$'\t' read -r p e s; do PANE[$p]=$e PANE_SF[$p]=$s; done < <(tern inspect --json 2>/dev/null |
+		jq -r '.panes[]? | [.pane, (if .exited == null then "live" else "exited" end), (.omp_session_file // "")] | @tsv')
+	PANES_LOADED=1
+}
+refresh_panes() { PANES_LOADED=0; load_panes; }
+# block_state BLOCK [SESSION_FILE] -> live|exited|gone|other (the block now runs another omp session)
+block_state() {
+	[[ -n $1 ]] || { printf gone; return; }
+	load_panes
+	local st=${PANE[$1]:-gone}
+	if [[ $st == live && -n ${2:-} && -n ${PANE_SF[$1]:-} && ${PANE_SF[$1]} != "$2" ]]; then st=other; fi
+	printf '%s' "$st"
+}
+block_live() { [[ $(block_state "$@") == live ]]; }
+sid_of() { local b=${1##*/}; b=${b%.jsonl}; printf '%s' "${b##*_}"; }
+# continues FILE SESSION_FILE: FILE's session is omp's continuation of SESSION_FILE's (omp moves a
+# session to a new id when a second process opens it, and --resume then follows the move).
+continues() {
+	[[ -f $1 ]] || return 1
+	[[ $(head -n 3 "$1" | jq -r 'select(.type == "session") | .continuationOf // empty' 2>/dev/null) == "$(sid_of "$2")" ]]
+}
+# live_block_for SESSION_FILE -> a live pane running that session or its continuation, if any
+live_block_for() {
+	local p
+	load_panes
+	for p in "${!PANE_SF[@]}"; do
+		[[ ${PANE[$p]} == live && -n ${PANE_SF[$p]} ]] || continue
+		if [[ ${PANE_SF[$p]} == "$1" ]] || continues "${PANE_SF[$p]}" "$1"; then printf '%s' "$p"; return; fi
+	done
+	return 0
+}
+
+launch() { # ID SPLIT
+	local id=$1 split=$2 cwd out block placement sf
+	need tern
+	load_panes
+	cwd=$(jq -r .cwd "$(reg_file "$id")")
+	[[ -d $cwd ]] || die "thread directory is gone: $cwd"
+	sf=$(session_file "$id")
+	if [[ -n $sf ]]; then
+		# A second omp on a session it does not own moves to a new session id: adopt the open block instead.
+		block=$(live_block_for "$sf")
+		if [[ -n $block ]]; then
+			reg_update "$id" '.block = ($b | tonumber) | .state = "active" | del(.pending) | .session_file = $f' \
+				--arg b "$block" --arg f "${PANE_SF[$block]}"
+			LAUNCHED="the block already running it (block $block)"
+			return 0
+		fi
+	fi
+	if ((split)); then
+		[[ -n ${TERN_PANE:-} ]] || die "--split needs to run inside a Tern pane (TERN_PANE unset)"
+		out=$(tern split "$TERN_PANE" right --cwd "$cwd" --json -- "$SELF" _exec "$id") || die "tern split failed"
+		placement="split beside block $TERN_PANE"
+	else
+		out=$(tern new tab --cwd "$cwd" --json -- "$SELF" _exec "$id") || die "tern new tab failed"
+		placement="new tab"
+	fi
+	block=$(jq -r '.block' <<<"$out")
+	[[ $block =~ ^[0-9]+$ ]] || die "unexpected tern output: $out"
+	reg_update "$id" '.block = ($b | tonumber) | .placement = $p | .state = "active"' --arg b "$block" --arg p "$placement"
+	PANES_LOADED=0
+	LAUNCHED="$placement (block $block)"
+}
+
+# ---------- status ----------
+
+# Reads session JSONL lines on stdin; prints "<status> <seen>" where seen=1 when a user
+# message newer than $marker exists (always 1 without a marker).
+STATUS_JQ='
+def has_item($x): any(.[]; . == $x);
+[inputs | fromjson? | select(type == "object")] as $e
+| ([$e[] | select(.type == "message")] | last) as $last
+| [$e[] | select(.type == "message" and .message.role == "toolResult") | .message.toolCallId] as $results
+| ([$e[] | select(.type == "custom" and .customType == "tool_approval_resolved") | .data.toolCallId] + $results) as $done
+| [$e[] | select(.type == "custom" and .customType == "tool_approval_requested") | .data
+   | select(.toolCallId as $t | $done | has_item($t) | not)
+   | select(.parentToolCallId == null or (.parentToolCallId as $p | $results | has_item($p) | not))] as $pending
+| [if $last.message.role == "assistant" then ($last.message.content // [])[] else empty end
+   | select(type == "object" and .type == "toolCall" and .name == "ask") | .id
+   | select(. as $t | $results | has_item($t) | not)] as $asks
+| ([$e | to_entries[] | select(.value.type == "custom" and .value.customType == "session_exit") | .key] | last // -1) as $xi
+| ([$e | to_entries[] | select(.value.type == "message") | .key] | last // -1) as $mi
+| (if $marker == "" then true
+   else any($e[]; ((.type == "message" and .message.role == "user") or .type == "custom_message")
+                  and (.timestamp // "") > $marker) end) as $seen
+| (if ($pending | length) > 0 or ($asks | length) > 0 then "needs_input"
+   elif $last == null then "starting"
+   elif $xi > $mi then "exited"
+   elif $last.message.role == "assistant" then
+     ({"stop": "idle", "length": "idle", "error": "failed", "aborted": "interrupted"}[$last.message.stopReason // ""] // "working")
+   else "working" end) as $st
+| "\($st) \(if $seen then 1 else 0 end)"'
+
+# file_status FILE MARKER -> "<status> <seen>"
+file_status() {
+	local sf=$1 marker=$2 out n
+	out=$(tail -n "$TAIL_LINES" "$sf" | jq -nRr --arg marker "$marker" "$STATUS_JQ")
+	if [[ $out == starting* || $out == *" 0" ]]; then
+		n=$(wc -l <"$sf")
+		if ((n > TAIL_LINES)); then out=$(jq -nRr --arg marker "$marker" "$STATUS_JQ" <"$sf"); fi
+	fi
+	printf '%s\n' "$out"
+}
+
+# status ID -> starting|working|needs_input|idle|failed|interrupted|exited|closed|settled|archived
+status_of() {
+	local id=$1 sf st seen bs
+	load "$id"
+	case $R_state in settled | archived) printf '%s' "$R_state"; return ;; esac
+	load_panes
+	sf=$(session_file "$id")
+	bs=$(block_state "$R_block" "$sf")
+	if [[ ($bs == gone || $bs == other) && -n $sf ]]; then
+		# Its session runs in another block (Tern reopened it after a restart, or omp moved it to a
+		# continuation id): follow it there.
+		local b
+		b=$(live_block_for "$sf")
+		if [[ -n $b ]]; then
+			sf=${PANE_SF[$b]}
+			reg_update "$id" '.block = ($b | tonumber) | .session_file = $f' --arg b "$b" --arg f "$sf"
+			bs=live
+		fi
+	fi
+	[[ $bs == gone || $bs == other ]] && { printf closed; return; }
+	[[ $bs == exited ]] && { printf exited; return; }
+	[[ -n $sf ]] || { printf starting; return; }
+	read -r st seen < <(file_status "$sf" "$R_marker")
+	# session_exit is the last record of a resumed session until its next turn; the block is live, so omp runs.
+	[[ $st == exited ]] && st=idle
+	if [[ -n $R_marker ]]; then
+		if [[ $seen == 1 ]]; then reg_update "$id" 'del(.marker)'
+		elif [[ $st != needs_input ]]; then st=working; fi
+	fi
+	printf '%s' "$st"
+}
+
+status_code() {
+	case $1 in
+	idle) echo 0 ;;
+	needs_input) echo 2 ;;
+	failed | interrupted) echo 3 ;;
+	closed | exited | settled | archived) echo 4 ;;
+	*) echo -1 ;;
+	esac
+}
+
+activity_epoch() { # ID -> epoch seconds of last activity
+	local sf
+	sf=$(session_file "$1")
+	if [[ -n $sf ]]; then stat -c %Y "$sf"; else date -d "$R_created" +%s; fi
+}
+
+display_title() { # needs load; ID
+	local sf t=""
+	if [[ $R_title_source != user ]]; then
+		sf=$(session_file "$1")
+		[[ -n $sf ]] && t=$(head -n 1 "$sf" | jq -r 'select(.type == "title") | .title // empty' 2>/dev/null || true)
+	fi
+	printf '%s' "${t:-$R_title}"
+}
+
+pad() { # STRING WIDTH: truncate/pad by characters (printf widths count bytes)
+	local s=$1 w=$2
+	((${#s} > w)) && s="${s:0:w-1}…"
+	printf '%s%*s' "$s" $((w - ${#s})) ''
+}
+
+human_age() {
+	local s=$1
+	if ((s < 60)); then printf '%ds' "$s"
+	elif ((s < 3600)); then printf '%dm' $((s / 60))
+	elif ((s < 86400)); then printf '%dh' $((s / 3600))
+	else printf '%dd' $((s / 86400)); fi
+}
+
+# ---------- git ----------
+
+# make_worktree CWD SLUG BRANCH BASE -> sets WT WT_CWD BR BASE_REF BASE_SHA REPO
+make_worktree() {
+	local cwd=$1 slug=$2 branch=$3 base=$4 common prefix
+	need git
+	git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $cwd"
+	common=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir)
+	if [[ ${common##*/} == .git ]]; then REPO=${common%/.git}; else REPO=$common; fi
+	prefix=$(git -C "$cwd" rev-parse --show-prefix)
+	BASE_REF=${base:-$(git -C "$cwd" symbolic-ref --short -q HEAD || git -C "$cwd" rev-parse HEAD)}
+	BASE_SHA=$(git -C "$cwd" rev-parse --verify -q "$BASE_REF^{commit}") || die "unknown base: $BASE_REF"
+	BR=${branch:-thread/$slug}
+	git -C "$cwd" check-ref-format --branch "$BR" >/dev/null || die "bad branch name: $BR"
+	git -C "$cwd" show-ref --verify --quiet "refs/heads/$BR" && die "branch already exists: $BR"
+	WT=$WT_ROOT/${REPO##*/}/$slug
+	[[ -e $WT ]] && die "worktree path exists: $WT"
+	mkdir -p "${WT%/*}"
+	git -C "$cwd" worktree add -q -b "$BR" "$WT" "$BASE_SHA" >&2 || die "git worktree add failed"
+	WT_CWD=$WT/$prefix
+	WT_CWD=${WT_CWD%/}
+	[[ -d $WT_CWD ]] || WT_CWD=$WT
+}
+
+git_info() { # CWD -> sets REPO BR BASE_SHA (empty outside git)
+	local cwd=$1 common
+	REPO="" BR="" BASE_SHA=""
+	git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || return 0
+	common=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir)
+	if [[ ${common##*/} == .git ]]; then REPO=${common%/.git}; else REPO=$common; fi
+	BR=$(git -C "$cwd" symbolic-ref --short -q HEAD || true)
+	BASE_SHA=$(git -C "$cwd" rev-parse -q --verify 'HEAD^{commit}' || true)
+}
+
+# ---------- commands ----------
+
+cmd_new() {
+	local worktree=0 branch="" base="" model="" thinking="" approval="" split=0 title="" cwd=$PWD
+	local group="" parent="" fork_from="" prompt id slug title_source=user
+	while (($#)); do
+		case $1 in
+		--worktree) worktree=1 ;;
+		--branch) branch=${2?--branch needs a value}; shift ;;
+		--base) base=${2?--base needs a value}; shift ;;
+		--model) model=${2?--model needs a value}; shift ;;
+		--thinking) thinking=${2?--thinking needs a value}; shift ;;
+		--approval) approval=${2?--approval needs a value}; shift ;;
+		--split) split=1 ;;
+		--title) title=${2?--title needs a value}; shift ;;
+		--cwd) cwd=${2?--cwd needs a value}; shift ;;
+		--group) group=${2?}; shift ;;           # internal (fanout)
+		--parent) parent=${2?}; shift ;;         # internal (fork)
+		--fork-from) fork_from=${2?}; shift ;;   # internal (fork)
+		--) shift; break ;;
+		-?*) die "new: unknown option $1" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	prompt=$(read_text_arg "$@")
+	[[ -n $prompt || -n $fork_from ]] || die "new: PROMPT is required"
+	[[ -z $approval || $approval =~ ^(always-ask|always-ask-cached|write|yolo)$ ]] || die "--approval must be always-ask|always-ask-cached|write|yolo"
+	[[ -n $branch || -n $base ]] && ((!worktree)) && die "--branch/--base need --worktree"
+	cwd=$(realpath "$cwd") || die "no such directory: $cwd"
+	[[ -d $cwd ]] || die "not a directory: $cwd"
+
+	id=$(new_uuid)
+	if [[ -z $title ]]; then
+		title_source=prompt
+		title=$(title_from_prompt "${prompt:-fork}")
+	fi
+	mkdir -p "$REG"
+
+	local wt="" br="" base_ref="" base_sha="" repo=""
+	if ((worktree)); then
+		slug=$(slugify "$title" 32)-${id:0:6}
+		make_worktree "$cwd" "$slug" "$branch" "$base"
+		wt=$WT br=$BR base_ref=$BASE_REF base_sha=$BASE_SHA repo=$REPO cwd=$WT_CWD
+	else
+		git_info "$cwd"
+		br=$BR base_ref=$BR base_sha=$BASE_SHA repo=$REPO
+	fi
+
+	local marker=""
+	[[ -n $prompt ]] && marker=$(now_iso)
+	jq -n --arg id "$id" --arg title "$title" --arg ts "$title_source" --arg prompt "$prompt" \
+		--arg cwd "$cwd" --arg repo "$repo" --arg branch "$br" --arg base "$base_ref" --arg base_sha "$base_sha" \
+		--arg worktree "$wt" --arg model "$model" --arg thinking "$thinking" --arg approval "$approval" \
+		--arg parent "$parent" --arg fork_from "$fork_from" --arg group "$group" --arg created "$(now_iso)" \
+		--arg marker "$marker" '
+		def n: if . == "" then null else . end;
+		{id: $id, title: $title, title_source: $ts, prompt: ($prompt | n), cwd: $cwd, repo: ($repo | n),
+		 branch: ($branch | n), base: ($base | n), base_sha: ($base_sha | n), worktree: ($worktree | n),
+		 model: ($model | n), thinking: ($thinking | n), approval: ($approval | n), block: null,
+		 parent: ($parent | n), fork_from: ($fork_from | n), group: ($group | n), pinned: false,
+		 state: "active", pr: null, created: $created, marker: ($marker | n)}' >"$(reg_file "$id").tmp"
+	mv -f "$(reg_file "$id").tmp" "$(reg_file "$id")"
+
+	if ! launch "$id" "$split"; then
+		die "launch failed; record kept at $(reg_file "$id")"
+	fi
+	printf '%s  %s\n' "$id" "$title"
+	printf '  opened in %s\n' "$LAUNCHED"
+	[[ -n $model ]] && printf '  model: %s\n' "$model"
+	if [[ -n $wt ]]; then printf '  worktree: %s (branch %s from %s)\n' "$wt" "$br" "$base_ref"
+	else printf '  cwd: %s\n' "$cwd"; fi
+	[[ -n $parent ]] && printf '  forked from %s\n' "${parent:0:8}"
+	return 0
+}
+
+cmd__exec() { # internal: run by Tern inside the new block
+	local id=$1 f sf pending="" prompt=""
+	f=$(reg_file "$id")
+	[[ -f $f ]] || die "no thread $id"
+	load "$id"
+	cd "$R_cwd"
+	pending=$(jq -j '.pending // ""' "$f"; printf x)
+	pending=${pending%x}
+	[[ -n $pending ]] && reg_update "$id" 'del(.pending)'
+	sf=$(session_file "$id")
+	local -a args=(omp)
+	if [[ -n $sf ]]; then
+		args+=(--resume "$sf")
+	else
+		if [[ -n $R_parent ]]; then
+			local from
+			from=$(jq -r '.fork_from // empty' "$f")
+			[[ -f $from ]] || die "fork source is gone: $from"
+			args+=(--fork "$from")
+		fi
+		args+=(--session-id "$id")
+		[[ -n $R_model ]] && args+=(--model "$R_model")
+		[[ -n $R_thinking ]] && args+=(--thinking "$R_thinking")
+		prompt=$(jq -j '.prompt // ""' "$f"; printf x)
+		prompt=${prompt%x}
+	fi
+	[[ -n $R_approval ]] && args+=(--approval-mode "$R_approval")
+	[[ -n $pending ]] && prompt=$pending
+	[[ -n $prompt ]] && args+=(-- "$prompt")
+	exec "${args[@]}"
+}
+
+cmd_ls() {
+	local all=0 group="" json=0 id st t age now rank rows=() act
+	while (($#)); do
+		case $1 in
+		--all) all=1 ;;
+		--group) group=${2?--group needs a value}; shift ;;
+		--json) json=1 ;;
+		*) die "ls: unknown option $1" ;;
+		esac
+		shift
+	done
+	now=$(date +%s)
+	load_panes
+	local objs=()
+	while read -r id; do
+		[[ -n $id ]] || continue
+		st=$(status_of "$id")
+		load "$id"
+		[[ $st == archived && $all == 0 ]] && continue
+		[[ -n $group && $R_group != "$group"* ]] && continue
+		t=$(display_title "$id")
+		act=$(activity_epoch "$id")
+		age=$((now - act))
+		if [[ $R_pinned == true ]]; then rank=0
+		else case $st in needs_input) rank=1 ;; working | starting) rank=2 ;; idle) rank=3 ;; *) rank=4 ;; esac; fi
+		if ((json)); then
+			objs+=("$(jq -c --arg st "$st" --arg t "$t" --argjson age "$age" --argjson rank "$rank" --argjson act "$act" \
+				'{id, status: $st, title: $t, branch, worktree, cwd, pr, group, parent, model, pinned, state, block,
+				  age_seconds: $age, _rank: $rank, _act: $act}' "$(reg_file "$id")")")
+		else
+			local where=${R_branch:--}
+			[[ -n $R_pr_number ]] && where="$where #$R_pr_number${R_pr_state:+ ${R_pr_state,,}}"
+			rows+=("$rank"$'\t'"$act"$'\t'"$([[ $R_pinned == true ]] && echo '*' || echo ' ')${id:0:8}  $(pad "$st" 11)  $(pad "$t" 46)  $(pad "$where" 28)  $(human_age "$age")")
+		fi
+	done < <(all_ids)
+	if ((json)); then
+		((${#objs[@]})) || { echo '[]'; return; }
+		printf '%s\n' "${objs[@]}" | jq -s 'sort_by(._rank, -._act) | map(del(._rank, ._act))'
+		return
+	fi
+	((${#rows[@]})) || { note "no threads"; return; }
+	printf ' %s  %s  %s  %s  %s\n' "$(pad ID 8)" "$(pad STATUS 11)" "$(pad TITLE 46)" "$(pad 'BRANCH / PR' 28)" AGE
+	printf '%s\n' "${rows[@]}" | sort -t $'\t' -k1,1n -k2,2nr | cut -f3-
+}
+
+# Active branch: walk parentId back from the last entry. model_usage records hang off whichever entry
+# started the request (title, composer prediction), so they never mark the leaf.
+BRANCH_JQ='
+[inputs | fromjson? | select(type == "object")] as $e
+| ($e | map(select(.id != null) | {key: .id, value: .}) | from_entries) as $by
+| [($e | map(select(.id != null and .type != "model_usage")) | last) | recurse(if .parentId then $by[.parentId] else empty end; . != null)]
+| reverse'
+
+cmd_read() {
+	local id n=0 sf
+	(($#)) || die "read: ID required"
+	id=$(find_thread "$1"); shift
+	while (($#)); do
+		case $1 in
+		--last) n=${2?--last needs a value}; shift ;;
+		*) die "read: unknown option $1" ;;
+		esac
+		shift
+	done
+	[[ $n =~ ^[0-9]+$ ]] || die "--last needs a number"
+	sf=$(session_file "$id")
+	[[ -n $sf ]] || die "thread ${id:0:8} has no session file yet"
+	jq -nRr --argjson n "$n" "$BRANCH_JQ"'
+	| def text: if type == "string" then . else [.[]? | select(.type == "text") | .text] | join("\n") end;
+	  def clip($k): if length > $k then .[:$k] + "…" else . end;
+	  map(
+	    if .type == "custom_message" then
+	      (if .display == false then empty else "── \(.customType) ──\n\(.content | text | clip(600))" end)
+	    elif .type != "message" then empty
+	    elif .message.role == "user" then "── user ──\n\(.message.content | text)"
+	    elif .message.role == "assistant" then
+	      "── assistant ──"
+	      + ([.message.content[]? | select(type == "object")
+	          | if .type == "text" then "\n" + .text
+	            elif .type == "toolCall" then "\n  → \(.name)\(if .intent then ": " + .intent else "" end)"
+	            else empty end] | join(""))
+	      + (if .message.stopReason == "error" then "\n  ✗ error: \(.message.errorMessage // "")"
+	         elif .message.stopReason == "aborted" then "\n  ✗ interrupted" else "" end)
+	    elif .message.role == "toolResult" and .message.isError == true then "  ← \(.message.toolName) failed"
+	    else empty end)
+	| if $n > 0 then .[-$n:] else . end
+	| join("\n\n")' <"$sf"
+}
+
+cmd_last() {
+	local id sf out
+	(($#)) || die "last: ID required"
+	id=$(find_thread "$1")
+	sf=$(session_file "$id")
+	[[ -n $sf ]] || die "thread ${id:0:8} has no session file yet"
+	out=$(jq -nRr "$BRANCH_JQ"'
+	| map(select(.type == "message" and .message.role == "assistant")
+	      | [.message.content[]? | select(type == "object" and .type == "text") | .text] | join("\n")
+	      | select(length > 0))
+	| last // empty' <"$sf")
+	[[ -n $out ]] || die "thread ${id:0:8} has no assistant reply yet"
+	printf '%s\n' "$out"
+}
+
+cmd_send() {
+	local queue=0 id text st
+	(($#)) || die "send: ID required"
+	id=$(find_thread "$1"); shift
+	while (($#)); do
+		case $1 in
+		--queue) queue=1 ;;
+		--) shift; break ;;
+		*) break ;;
+		esac
+		shift
+	done
+	text=$(read_text_arg "$@")
+	[[ -n $text ]] || die "send: TEXT is required"
+	st=$(status_of "$id")
+	if [[ $st == closed || $st == settled ]]; then
+		# Open in another block (resumed by hand)? Use that one; a second omp would fork the session.
+		local sf b
+		sf=$(session_file "$id")
+		b=""
+		[[ -n $sf ]] && b=$(live_block_for "$sf")
+		if [[ -n $b ]]; then
+			reg_update "$id" '.block = ($b | tonumber) | .state = "active"' --arg b "$b"
+			st=$(status_of "$id")
+		fi
+	fi
+	load "$id"
+	case $st in
+	archived) die "thread ${id:0:8} is archived" ;;
+	closed | exited | settled)
+		reg_update "$id" '.pending = $t | .marker = $m | .state = "active"' --arg t "$text" --arg m "$(now_iso)"
+		launch "$id" 0
+		printf '%s  reopened in %s with the message\n' "${id:0:8}" "$LAUNCHED"
+		return ;;
+	needs_input)
+		die "thread ${id:0:8} is waiting for an approval or an answer; it must be answered in its block (thread focus ${id:0:8}). Keys sent now would answer the prompt." ;;
+	starting)
+		die "thread ${id:0:8} is still starting; retry once it is working or idle" ;;
+	esac
+	reg_update "$id" '.marker = $m' --arg m "$(now_iso)"
+	# Bracketed paste: newlines stay in the draft and "/" or "@" open no completion menu that Enter would pick.
+	tern send "$R_block" paste "$text" >/dev/null
+	sleep 0.3
+	if ((queue)); then tern send "$R_block" keys Ctrl+q >/dev/null; else tern send "$R_block" keys Enter >/dev/null; fi
+	printf '%s  %s (%s)\n' "${id:0:8}" "$([[ $queue == 1 ]] && echo queued || echo sent)" "$st"
+}
+
+cmd_wait() {
+	local any=0 timeout=0 ids=() id st code start worst=-1 out
+	while (($#)); do
+		case $1 in
+		--any) any=1 ;;
+		--timeout) timeout=${2?--timeout needs a value}; shift ;;
+		-*) die "wait: unknown option $1" ;;
+		*) ids+=("$(find_thread "$1")") ;;
+		esac
+		shift
+	done
+	((${#ids[@]})) || die "wait: ID required"
+	[[ $timeout =~ ^[0-9]+$ ]] || die "--timeout needs seconds"
+	start=$SECONDS
+	local -A fin=()
+	while :; do
+		refresh_panes
+		for id in "${ids[@]}"; do
+			[[ -n ${fin[$id]:-} ]] && continue
+			st=$(status_of "$id")
+			code=$(status_code "$st")
+			((code >= 0)) || continue
+			fin[$id]=$st
+			printf '%s %s\n' "${id:0:8}" "$st"
+			((code > worst)) && worst=$code
+			if ((any)); then exit "$code"; fi
+		done
+		((${#fin[@]} == ${#ids[@]})) && exit "$worst"
+		if ((timeout > 0 && SECONDS - start >= timeout)); then
+			for id in "${ids[@]}"; do
+				[[ -n ${fin[$id]:-} ]] || printf '%s %s\n' "${id:0:8}" "$(status_of "$id")"
+			done
+			exit 124
+		fi
+		sleep 2
+	done
+}
+
+cmd_stop() {
+	local id st
+	(($#)) || die "stop: ID required"
+	id=$(find_thread "$1")
+	st=$(status_of "$id")
+	load "$id"
+	[[ $st == working ]] || die "thread ${id:0:8} is $st, not working"
+	tern send "$R_block" keys Escape >/dev/null
+	printf '%s  interrupt sent\n' "${id:0:8}"
+}
+
+cmd_focus() {
+	local id
+	(($#)) || die "focus: ID required"
+	id=$(find_thread "$1")
+	load "$id"
+	block_live "$R_block" "$(session_file "$id")" || die "thread ${id:0:8} has no open block; use: thread reopen ${id:0:8}"
+	tern focus "$R_block" >/dev/null
+	printf '%s  focused block %s\n' "${id:0:8}" "$R_block"
+}
+
+cmd_fork() {
+	local id sf worktree=0 opts=() prompt=()
+	(($#)) || die "fork: ID required"
+	id=$(find_thread "$1"); shift
+	while (($#)); do
+		case $1 in
+		--worktree) worktree=1 ;;
+		--split) opts+=(--split) ;;
+		--model | --thinking | --title | --branch) opts+=("$1" "${2?$1 needs a value}"); shift ;;
+		--) shift; prompt=("$@"); break ;;
+		-?*) die "fork: unknown option $1" ;;
+		*) prompt=("$@"); break ;;
+		esac
+		shift
+	done
+	sf=$(session_file "$id")
+	[[ -n $sf ]] || die "thread ${id:0:8} has no session file to fork yet"
+	load "$id"
+	local -a args=(--parent "$id" --fork-from "$sf")
+	if ((worktree)); then
+		args+=(--worktree --base "${R_branch:-HEAD}" --cwd "${R_worktree:-$R_cwd}")
+	else
+		args+=(--cwd "$R_cwd")
+	fi
+	[[ -n $R_thinking ]] && args+=(--thinking "$R_thinking")
+	[[ -n $R_approval ]] && args+=(--approval "$R_approval")
+	[[ -n $R_group ]] && args+=(--group "$R_group")
+	if [[ " ${opts[*]-} " != *" --title "* ]]; then args+=(--title "$R_title (fork)"); fi
+	cmd_new "${args[@]}" "${opts[@]}" -- "${prompt[@]}"
+}
+
+close_block() { # ID (after load); never closes a block that now runs another session
+	case $(block_state "$R_block" "$(session_file "$1")") in
+	live | exited) tern close "$R_block" >/dev/null 2>&1 || true ;;
+	esac
+}
+
+cmd_settle() {
+	local id
+	(($#)) || die "settle: ID required"
+	id=$(find_thread "$1")
+	load "$id"
+	[[ $R_state == archived ]] && die "thread ${id:0:8} is archived"
+	close_block "$id"
+	reg_update "$id" '.state = "settled" | .block = null | .settled_at = $t | del(.marker, .pending)' --arg t "$(now_iso)"
+	printf '%s  settled (session%s kept)\n' "${id:0:8}" "${R_worktree:+ and worktree}"
+}
+
+cmd_reopen() {
+	local id split=0
+	(($#)) || die "reopen: ID required"
+	id=$(find_thread "$1"); shift
+	[[ ${1:-} == --split ]] && split=1
+	load "$id"
+	block_live "$R_block" "$(session_file "$id")" && die "thread ${id:0:8} is open in block $R_block (thread focus ${id:0:8})"
+	[[ -d $R_cwd ]] || die "thread directory is gone: $R_cwd"
+	reg_update "$id" '.state = "active" | del(.marker, .settled_at)'
+	launch "$id" "$split"
+	printf '%s  reopened in %s\n' "${id:0:8}" "$LAUNCHED"
+}
+
+branch_merged() { # after load: 0 if R_branch is merged into R_base (or its PR merged)
+	[[ $R_pr_state == MERGED ]] && return 0
+	[[ -n $R_base ]] || return 1
+	git -C "$R_repo" merge-base --is-ancestor "$R_branch" "$R_base" 2>/dev/null
+}
+
+cmd_archive() {
+	local id delwt=0 force=0 dirty
+	(($#)) || die "archive: ID required"
+	id=$(find_thread "$1"); shift
+	while (($#)); do
+		case $1 in
+		--delete-worktree) delwt=1 ;;
+		--force) force=1 ;;
+		*) die "archive: unknown option $1" ;;
+		esac
+		shift
+	done
+	load "$id"
+	if ((delwt)) && [[ -n $R_worktree && -d $R_worktree ]]; then
+		dirty=$(git -C "$R_worktree" status --porcelain)
+		if [[ -n $dirty ]] && ((!force)); then
+			note "thread: worktree $R_worktree has uncommitted changes:"
+			note "$dirty"
+			die "refusing to delete it; commit them or pass --force"
+		fi
+	fi
+	close_block "$id"
+	if ((delwt)) && [[ -n $R_worktree ]]; then
+		if [[ -d $R_worktree ]]; then
+			if ((force)); then git -C "$R_repo" worktree remove --force "$R_worktree"
+			else git -C "$R_repo" worktree remove "$R_worktree"; fi
+			printf '%s  removed worktree %s\n' "${id:0:8}" "$R_worktree"
+		fi
+		if [[ -n $R_branch ]] && git -C "$R_repo" show-ref --verify --quiet "refs/heads/$R_branch"; then
+			if branch_merged; then
+				git -C "$R_repo" branch -D -q "$R_branch"
+				printf '%s  deleted merged branch %s\n' "${id:0:8}" "$R_branch"
+			else
+				printf '%s  kept branch %s (not merged into %s)\n' "${id:0:8}" "$R_branch" "${R_base:-its base}"
+			fi
+		fi
+		reg_update "$id" '.worktree_deleted = true'
+	fi
+	reg_update "$id" '.state = "archived" | .block = null | .archived_at = $t | del(.marker, .pending)' --arg t "$(now_iso)"
+	printf '%s  archived\n' "${id:0:8}"
+}
+
+cmd_diff() {
+	local id stat=0 dir f
+	(($#)) || die "diff: ID required"
+	id=$(find_thread "$1"); shift
+	[[ ${1:-} == --stat ]] && stat=1
+	load "$id"
+	dir=${R_worktree:-$R_cwd}
+	[[ -d $dir ]] || die "thread directory is gone: $dir"
+	[[ -n $R_base_sha ]] || die "thread ${id:0:8} is not in a git repository"
+	[[ -n $R_worktree ]] || note "thread: ${id:0:8} shares the checkout $dir; this diff includes anyone's changes there since $(git -C "$dir" rev-parse --short "$R_base_sha")"
+	if ((stat)); then
+		git -C "$dir" diff --stat "$R_base_sha"
+		git -C "$dir" ls-files --others --exclude-standard | sed 's/^/ ?? /'
+	else
+		git -C "$dir" diff "$R_base_sha"
+		while IFS= read -r f; do
+			git -C "$dir" diff --no-index -- /dev/null "$f" || true
+		done < <(git -C "$dir" ls-files --others --exclude-standard)
+	fi
+}
+
+cmd_fanout() {
+	local models="" opts=() m group code=0
+	while (($#)); do
+		case $1 in
+		--models) models=${2?--models needs a value}; shift ;;
+		--worktree | --split) opts+=("$1") ;;
+		--branch | --base | --thinking | --approval | --title | --cwd) opts+=("$1" "${2?$1 needs a value}"); shift ;;
+		--model) die "fanout: use --models a,b,c" ;;
+		--) shift; break ;;
+		-?*) die "fanout: unknown option $1" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	[[ -n $models ]] || die "fanout: --models a,b,c is required"
+	local prompt
+	prompt=$(read_text_arg "$@")
+	[[ -n $prompt ]] || die "fanout: PROMPT is required"
+	group=$(new_uuid)
+	group=${group:0:8}
+	local title="" branch="" rest=() i
+	for ((i = 0; i < ${#opts[@]}; i++)); do
+		case ${opts[i]} in
+		--title) title=${opts[i + 1]}; i=$((i + 1)) ;;
+		--branch) branch=${opts[i + 1]}; i=$((i + 1)) ;;
+		--worktree) ;;
+		*) rest+=("${opts[i]}") ;;
+		esac
+	done
+	[[ -n $title ]] || title=$(title_from_prompt "$prompt")
+	printf 'group %s\n' "$group"
+	IFS=, read -r -a ms <<<"$models"
+	for m in "${ms[@]}"; do
+		m=${m//[[:space:]]/}
+		[[ -n $m ]] || continue
+		local -a a=(new --worktree --model "$m" --group "$group" --title "$title [$m]")
+		[[ -n $branch ]] && a+=(--branch "$branch-$(slugify "$m" 24)")
+		printf '%s' "$prompt" | "$SELF" "${a[@]}" "${rest[@]}" - || code=1
+	done
+	return "$code"
+}
+
+pr_lookup() { # after load; prints JSON object or nothing
+	local dir=${R_worktree:-$R_cwd}
+	(cd "$dir" && gh pr list --head "$R_branch" --state all --limit 1 \
+		--json number,url,state,title,isDraft --jq '.[0] // empty')
+}
+
+cmd_pr() {
+	local id create=0 pr dir
+	(($#)) || die "pr: ID required"
+	id=$(find_thread "$1"); shift
+	[[ ${1:-} == --create ]] && create=1
+	need gh
+	load "$id"
+	[[ -n $R_branch ]] || die "thread ${id:0:8} has no branch"
+	dir=${R_worktree:-$R_cwd}
+	pr=$(pr_lookup)
+	if [[ -z $pr ]] && ((create)); then
+		[[ $R_branch != "$R_base" ]] || die "thread ${id:0:8} works on $R_branch directly; a PR needs its own branch"
+		git -C "$dir" push -u origin "$R_branch"
+		local -a a=(--fill --head "$R_branch")
+		[[ -n $R_base ]] && git -C "$dir" show-ref --verify --quiet "refs/heads/$R_base" && a+=(--base "$R_base")
+		(cd "$dir" && gh pr create "${a[@]}")
+		pr=$(pr_lookup)
+	fi
+	[[ -n $pr ]] || { note "no PR for branch $R_branch (thread pr ${id:0:8} --create opens one)"; return 1; }
+	reg_update "$id" '.pr = ($pr | fromjson | {number, url, state, title})' --arg pr "$pr"
+	jq -r '"#\(.number) \(.state | ascii_downcase)\(if .isDraft then " draft" else "" end)  \(.title)\n\(.url)"' <<<"$pr"
+}
+
+cmd_sweep() {
+	local apply=0 id st reason act now plan=() gh_ok=0 pr
+	[[ ${1:-} == --apply ]] && apply=1
+	command -v gh >/dev/null 2>&1 && gh_ok=1
+	now=$(date +%s)
+	load_panes
+	while read -r id; do
+		[[ -n $id ]] || continue
+		st=$(status_of "$id")
+		load "$id"
+		[[ $R_state == active && $R_pinned != true ]] || continue
+		[[ $st == working || $st == starting || $st == needs_input ]] && continue
+		reason=""
+		if ((gh_ok)) && [[ -n $R_branch && ( -n $R_worktree || -n $R_pr_url ) && $R_branch != "$R_base" ]]; then
+			pr=$(pr_lookup 2>/dev/null || true)
+			if [[ -n $pr ]]; then
+				reg_update "$id" '.pr = ($pr | fromjson | {number, url, state, title})' --arg pr "$pr"
+				case $(jq -r .state <<<"$pr") in
+				MERGED) reason="PR #$(jq -r .number <<<"$pr") merged" ;;
+				CLOSED) reason="PR #$(jq -r .number <<<"$pr") closed" ;;
+				esac
+			fi
+		fi
+		if [[ -z $reason ]]; then
+			act=$(activity_epoch "$id")
+			((now - act > STALE_DAYS * 86400)) && reason="idle $(human_age $((now - act)))"
+		fi
+		[[ -n $reason ]] && plan+=("$id"$'\t'"$reason"$'\t'"$(display_title "$id")")
+	done < <(all_ids)
+	((${#plan[@]})) || { echo "nothing to settle"; return 0; }
+	local line r t
+	for line in "${plan[@]}"; do
+		IFS=$'\t' read -r id r t <<<"$line"
+		if ((apply)); then cmd_settle "$id"; else printf 'would settle %s  %s  (%s)\n' "${id:0:8}" "$t" "$r"; fi
+	done
+	((apply)) || echo "run: thread sweep --apply"
+}
+
+cmd_pin() {
+	local id v=$1
+	shift
+	(($#)) || die "ID required"
+	id=$(find_thread "$1")
+	reg_update "$id" '.pinned = $v' --argjson v "$v"
+	printf '%s  %s\n' "${id:0:8}" "$([[ $v == true ]] && echo pinned || echo unpinned)"
+}
+
+main() {
+	need jq
+	(($#)) || { usage; exit 2; }
+	local cmd=$1
+	shift
+	mkdir -p "$REG"
+	case $cmd in
+	new) cmd_new "$@" ;;
+	ls | list) cmd_ls "$@" ;;
+	read) cmd_read "$@" ;;
+	last) cmd_last "$@" ;;
+	send) cmd_send "$@" ;;
+	wait) cmd_wait "$@" ;;
+	stop) cmd_stop "$@" ;;
+	focus) cmd_focus "$@" ;;
+	fork) cmd_fork "$@" ;;
+	settle) cmd_settle "$@" ;;
+	reopen) cmd_reopen "$@" ;;
+	archive) cmd_archive "$@" ;;
+	diff) cmd_diff "$@" ;;
+	fanout) cmd_fanout "$@" ;;
+	pr) cmd_pr "$@" ;;
+	sweep) cmd_sweep "$@" ;;
+	pin) cmd_pin true "$@" ;;
+	unpin) cmd_pin false "$@" ;;
+	status) local id; id=$(find_thread "${1?ID required}"); status_of "$id"; echo ;;
+	_exec) cmd__exec "$@" ;;
+	-h | --help | help) usage ;;
+	*) usage >&2; exit 2 ;;
+	esac
+}
+
+main "$@"
