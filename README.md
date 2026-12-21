@@ -2,8 +2,15 @@
 
 omp skills that give [Tern](https://stencil.so) the thread workflow of [T3 Code](https://github.com/pingdotgg/t3code):
 one agent conversation per task, optionally in its own git worktree, with live status, forks, model
-fan-out, PR links and settle/archive. A thread is one omp session running in its own Tern tab or pane,
-managed by `skills/threads/bin/thread`; you drive it with `/skill:threads …` and agents drive it from bash.
+fan-out, PR links and settle/archive. A thread is an omp session running in its own Tern agent block (a
+tab or pane), managed by `skills/threads/bin/thread`; you drive it with `/skill:threads …` and agents drive
+it from bash.
+
+Nothing is patched or kept running in the background: `thread` uses omp's CLI (`--session-id`, `--fork`,
+`--resume`, `omp worktree add`), Tern's CLI (`tern new tab`, `split`, `send`, `inspect`) and git. Tern
+draws each thread as an omp chat, so its "needs you" cards, notifications, Notification Center and
+**Copy link to chat** work for threads as for any omp block. What `thread` adds lives in its registry:
+the thread list, settle/archive/pin, fan-out groups and PR links. omp and Tern do not see those states.
 
 | Skill | For |
 | --- | --- |
@@ -20,7 +27,7 @@ cd omp-tern-skills
 omp skill list --json | jq -r '.skills[].name'   # threads, tern, thread-delegate
 ```
 
-Needs bash 4+, `jq`, `git`, `tern` (run omp inside a Tern pane); `gh` for `pr` and `sweep`.
+Needs bash 4+, `jq`, `git`, `omp`, `tern` (run omp inside a Tern pane); `gh` for `pr` and `sweep`.
 
 `/skill:threads …` needs `skills.enableSkillCommands` (on by default; check with
 `omp config get skills.enableSkillCommands`). Without it, ask the agent in prose ("start a thread that …").
@@ -47,25 +54,38 @@ From omp: `/skill:threads ls`. From omp's bash tool: `skill://threads/bin/thread
 | `sweep [--apply]` | Settle threads whose PR merged/closed or idle > 7 days (dry run without `--apply`). |
 | `pin ID` / `unpin ID` | Keep at the top of `ls` and out of `sweep`. |
 
-IDs are omp session ids; any unique prefix works. Worktrees live in `~/.omp/worktrees/<repo>/<slug>` on
-branch `thread/<slug>`; the registry is `~/.omp/agent/threads/<id>.json`.
+IDs are omp session ids; any unique prefix works. The registry is `~/.omp/agent/threads/<id>.json`.
 
-## T3 Code → omp + Tern
+Worktrees come from `omp worktree add`, in `~/.omp/worktrees/<repo>/<slug>` on branch `thread/<slug>`.
+On a copy-on-write filesystem (btrfs, APFS) omp clones the checkout including ignored files
+(`node_modules`, build caches, `.env`), so a worktree is ready to build at once; elsewhere it is a plain
+checkout. Uncommitted changes are not carried. They are not omp-managed worktrees, so
+`omp worktree clear` leaves them alone; `thread archive --delete-worktree` removes them.
 
-| T3 Code | Here |
-| --- | --- |
-| Thread | omp session (`--session-id`) in a Tern tab or pane |
-| Thread sidebar, status dots | `thread ls`; status read from the session file and Tern's pane list |
-| Worktree per thread (opt-in) | `thread new --worktree` |
-| Composer: send / queue / stop | `thread send`, `send --queue`, `stop` |
-| Fork | `thread fork` (`omp --fork`), parent recorded |
-| Multi-model | `thread fanout --models …` |
-| Diff view | `thread diff` |
-| PR link / create | `thread pr [--create]` (gh) |
-| Settle, snooze, archive | `thread settle` / `reopen` / `archive` |
-| Pinned threads | `thread pin` |
-| Auto-settle | none in the background; `thread sweep` on demand |
-| Claude / Codex providers | every thread is omp; `--model` picks the model |
+## T3 Code terms in omp and Tern
+
+| T3 Code | omp / Tern native | `thread` |
+| --- | --- | --- |
+| Thread | omp session in a Tern agent block | `new` |
+| Project | repo or working directory; omp groups sessions by directory, worktrees by repo | `--cwd` |
+| Scratch thread (no project) | omp started in `~` switches to a temp directory | — |
+| New worktree | `omp worktree add`; `/wt` moves the current session into one | `new --worktree` |
+| Sidebar | Tern Notification Center (needs you, working now), omp `/resume` picker | `ls` |
+| Working / needs-input status | Tern's per-block working flag and "needs you" cards | `ls`, `wait` |
+| Composer: send / queue / stop | omp Enter (steer) / Ctrl+Q or Ctrl+Enter (follow-up) / Esc | `send`, `send --queue`, `stop` |
+| Fork | omp `/fork`, `/fork tab\|pane` (Tern opens it), `omp --fork` | `fork` (records the parent) |
+| Side chat (`/side`, `/btw`) | omp `/btw` | — |
+| Subagents, lineage panel | omp `task` subagents | — (see `thread-delegate`) |
+| Same prompt, several models | — | `fanout --models …` |
+| Diff panel | Tern's +/− review of a run's edits | `diff` (everything since the base commit) |
+| PR link / create | omp status line `pr` segment; `gh` | `pr [--create]` |
+| Copy thread link | Tern **Copy link to chat** (`tern://omp?…`, resumes a closed block) | — |
+| Pop out a thread | move the pane to another tab or window | `--split` or a tab |
+| Settle / un-settle | — (closing a block keeps the session) | `settle` / `reopen` |
+| Archive, pin, thread groups | — | `archive`, `pin`, `--group` |
+| Automatic settlement | — | `sweep` on demand, never in the background |
+| Snooze | — (closest: put off a Tern "needs you" card) | not provided |
+| Claude / Codex providers | Tern ACP chats | every thread is omp; `--model` picks the model |
 
 ## How status works
 

@@ -330,6 +330,7 @@ human_age() {
 make_worktree() {
 	local cwd=$1 slug=$2 branch=$3 base=$4 common prefix
 	need git
+	need omp
 	git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $cwd"
 	common=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir)
 	if [[ ${common##*/} == .git ]]; then REPO=${common%/.git}; else REPO=$common; fi
@@ -342,7 +343,10 @@ make_worktree() {
 	WT=$WT_ROOT/${REPO##*/}/$slug
 	[[ -e $WT ]] && die "worktree path exists: $WT"
 	mkdir -p "${WT%/*}"
-	git -C "$cwd" worktree add -q -b "$BR" "$WT" "$BASE_SHA" >&2 || die "git worktree add failed"
+	# omp's own worktree add: on copy-on-write filesystems it reflink-clones the checkout, ignored files
+	# (node_modules, build caches, .env) included; elsewhere it falls back to a plain checkout.
+	omp worktree add -C "$(git -C "$cwd" rev-parse --show-toplevel)" -b "$BR" -q "$WT" "$BASE_SHA" >&2 ||
+		die "omp worktree add failed"
 	WT_CWD=$WT/$prefix
 	WT_CWD=${WT_CWD%/}
 	[[ -d $WT_CWD ]] || WT_CWD=$WT

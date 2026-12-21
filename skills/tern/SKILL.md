@@ -51,7 +51,16 @@ A block whose program exits 0 closes unless `--keep-open`; a failing program lea
 - Do not use `tern ctl carly lua` / `cx.agents` for agent work: answers share one slot
   (`state.carly.last_tool`) and it is not a supported route.
 
+## omp in Tern
+
+A block running omp is an **agent block**: Tern draws the session as a chat, records it in
+`tern inspect --json` (`panes[].omp_session_file`, `working`), raises "needs you" cards and notifications
+when omp waits for an approval or an answer, and reopens it (`--restore`/`--resume`) after a daemon
+restart. **Copy link to chat** gives a `tern://omp?…` link that resumes the session once its block closed.
+
 ## Fork this omp session into a block
+
+The user can type `/fork tab` or `/fork pane` in omp; Tern opens the fork. From the bash tool:
 
 ```bash
 tern new tab --cwd "$PWD" --json -- omp --fork "$PI_SESSION_FILE"
